@@ -9,6 +9,7 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../db/database_helper.dart';
 import 'app_state.dart';
+import 'docs_cripto.dart';
 import 'img_util.dart';
 
 /// Copia para la nube (respaldo en Dart): máx 1920 px, JPEG calidad 82.
@@ -118,6 +119,7 @@ class Cloud {
       if (deviceId == 'device') deviceId = 'tmp_${DateTime.now().microsecondsSinceEpoch}';
     }
     enabled = true;
+    DocsCripto.llave(); // llave pública de documentos (segundo plano)
   }
 
   /// Prueba de conexión: inserta un evento de prueba y lee la tabla.
@@ -221,7 +223,26 @@ class Cloud {
   /// para enviar (sin la marca interna `_fotos`).
   static Future<String> _prepararFotos(String body, int intentos) async {
     final m = jsonDecode(body);
-    if (m is! Map || m['_fotos'] == null) return body;
+    if (m is! Map || (m['_fotos'] == null && m['_cifrar'] == null)) return body;
+    // Carnets / CI: sin la llave pública todavía, la fila ESPERA en el
+    // celular (nunca se sube un documento sin cifrar).
+    LlaveDocs? llave;
+    final fotosTmp = m['_fotos'] is Map ? Map<String, dynamic>.from(m['_fotos'] as Map) : const <String, dynamic>{};
+    final hayDoc = List<String>.from((fotosTmp['etis'] as List?) ?? const []).any(DocsCripto.etiquetasDoc.contains);
+    if (m['_cifrar'] != null || hayDoc) {
+      llave = await DocsCripto.llave();
+      if (llave == null) throw const SinLlaveDocs();
+    }
+    final det0 = Map<String, dynamic>.from((m['detalle'] as Map?) ?? const {});
+    if (m['_cifrar'] is Map && (m['_cifrar'] as Map).isNotEmpty) {
+      final campos = Map<String, dynamic>.from(m['_cifrar'] as Map);
+      det0['cifrado'] = await DocsCripto.cifrarTexto(llave!, campos);
+      det0['cifrado_campos'] = campos.keys.toList();
+      det0['cifrado_kid'] = llave!.kid;
+    }
+    m['detalle'] = det0;
+    m.remove('_cifrar');
+    if (m['_fotos'] == null) return jsonEncode(m);
     final f = Map<String, dynamic>.from(m['_fotos'] as Map);
     final rutas = List<String>.from((f['rutas'] as List?) ?? const []);
     final campo = (f['campo'] as String?) ?? 'foto_url';
@@ -229,8 +250,20 @@ class Cloud {
     final cals = List<String>.from((f['cals'] as List?) ?? const []);
     final etis = List<String>.from((f['etis'] as List?) ?? const []);
     final urls = <String>[], tipos = <String>[];
+    final docs = <Map<String, dynamic>>[];
     for (int i = 0; i < rutas.length; i++) {
       if (!await File(rutas[i]).exists()) continue; // foto borrada: el evento va igual
+      final eti = i < etis.length ? etis[i] : '';
+      if (DocsCripto.etiquetasDoc.contains(eti)) {
+        // Carnet / documento: SOLO cifrado (sin enlace público).
+        final ruta = await subirDocCifrado(rutas[i], llave!, sufijo: '_$i');
+        if (ruta == null) {
+          if (intentos < 40) throw Exception('documento sin subir');
+          continue; // nunca se sube sin cifrar: tras muchos intentos va sin él
+        }
+        docs.add({'p': ruta, 'e': eti, 'k': llave!.kid});
+        continue;
+      }
       final u = await subirFoto(rutas[i], sufijo: rutas.length > 1 ? '${sufijo}_$i' : sufijo,
           cal: i < cals.length ? cals[i] : 'evidencia');
       if (u == null) {
@@ -243,6 +276,7 @@ class Cloud {
       tipos.add(i < etis.length ? etis[i] : '');
     }
     final det = Map<String, dynamic>.from((m['detalle'] as Map?) ?? const {});
+    if (docs.isNotEmpty) det['docs'] = docs;
     if (tipos.any((t) => t.isNotEmpty)) det['fotos_tipo'] = tipos;
     if (urls.isNotEmpty) {
       if (campo == 'fotos_url') {
@@ -266,7 +300,22 @@ class Cloud {
     final det = Map<String, dynamic>.from((fila['detalle'] as Map?) ?? const {});
     det['uid'] = uid;
     det['ts'] ??= DateTime.now().toUtc().toIso8601String();
-    await _guardarEnCola('eventos', uid, {...fila, 'detalle': det, 'device_id': deviceId});
+    // CI / documento de visitas, huéspedes y repartidores: viajan cifrados
+    // (se cifran al enviar, con la llave pública del dueño).
+    final cifrar = <String, dynamic>{};
+    if (DocsCripto.tiposSensibles.contains(fila['tipo'])) {
+      for (final c in DocsCripto.camposSensibles) {
+        final v = det[c];
+        if (v != null && '$v'.trim().isNotEmpty) cifrar[c] = '$v'.trim();
+        det.remove(c);
+      }
+    }
+    await _guardarEnCola('eventos', uid, {
+      ...fila,
+      'detalle': det,
+      'device_id': deviceId,
+      if (cifrar.isNotEmpty) '_cifrar': cifrar,
+    });
   }
 
   static Future<void> _guardarEnCola(String tabla, String uid, Map<String, dynamic> fila) async {
@@ -303,8 +352,12 @@ class Cloud {
     _vaciando = true;
     try {
       final db = await DB.instance.database;
+      final esperan = <String>{}; // sin llave de documentos todavía
       while (true) {
-        final filas = await db.query('cola_nube', orderBy: 'rowid', limit: 20);
+        final filas = await db.query('cola_nube',
+            where: esperan.isEmpty ? null : 'uid NOT IN (${List.filled(esperan.length, '?').join(',')})',
+            whereArgs: esperan.isEmpty ? null : esperan.toList(),
+            orderBy: 'rowid', limit: 20);
         if (filas.isEmpty) break;
         for (final row in filas) {
           final uid = row['uid'] as String;
@@ -325,11 +378,20 @@ class Cloud {
           }
           // Fotos pendientes: se suben ahora y el cuerpo queda guardado ya con
           // los links (si se corta, no se vuelven a subir).
-          await db.rawUpdate('UPDATE cola_nube SET intentos = intentos + 1 WHERE uid=?', [uid]);
           var body = row['body'] as String;
-          if (body.contains('"_fotos"')) {
-            body = await _prepararFotos(body, intentos);
+          if (body.contains('"_fotos"') || body.contains('"_cifrar"')) {
+            try {
+              await db.rawUpdate('UPDATE cola_nube SET intentos = intentos + 1 WHERE uid=?', [uid]);
+              body = await _prepararFotos(body, intentos);
+            } on SinLlaveDocs {
+              await db.rawUpdate('UPDATE cola_nube SET intentos = ? WHERE uid=?', [intentos, uid]);
+              lastError = 'Documentos protegidos: esperando la llave del monitor';
+              esperan.add(uid);
+              continue;
+            }
             await db.update('cola_nube', {'body': body}, where: 'uid=?', whereArgs: [uid]);
+          } else {
+            await db.rawUpdate('UPDATE cola_nube SET intentos = intentos + 1 WHERE uid=?', [uid]);
           }
           final r = await http
               .post(Uri.parse('$_rest/$tabla'),
@@ -792,6 +854,46 @@ class Cloud {
     }
   }
 
+  /// Carnet / documento: copia legible → sobre cifrado (OSB1) → nube.
+  /// Devuelve la RUTA en el almacenamiento (no hay enlace público que abra
+  /// la imagen: sin la llave privada del dueño es ilegible).
+  static Future<String?> subirDocCifrado(String path, LlaveDocs llave, {String sufijo = ''}) async {
+    if (AppState.instance.soloLocal) return null;
+    try {
+      await ImgUtil.esperarPendientes();
+      path = await ImgUtil.legible(path);
+      final f = File(path);
+      if (!await f.exists()) return null;
+      Uint8List? datos = await ImgUtil.miniaturaNube(path, cal: 'doc');
+      var mime = 'image/webp';
+      if (datos == null) {
+        final raw = await f.readAsBytes();
+        datos = await compute(_comprimirFotoBytes, raw) ?? raw;
+        mime = 'image/jpeg';
+      }
+      final sobre = await DocsCripto.cifrar(llave, datos, mime);
+      final name = '${_edSafe()}/protegidos/${DateTime.now().millisecondsSinceEpoch}_$deviceId$sufijo.osb';
+      Future<http.Response> subir(String tipo) => http
+          .post(Uri.parse('$_storage/object/$bucket/$name'),
+              headers: {'apikey': anonKey, 'Content-Type': tipo, 'x-upsert': 'false'}, body: sobre)
+          .timeout(const Duration(seconds: 30));
+      var r = await subir('application/octet-stream');
+      // Si el almacenamiento solo acepta imágenes, el sobre (igual de
+      // ilegible) se sube con tipo de imagen.
+      if (r.statusCode == 415 || (r.statusCode == 400 && r.body.toLowerCase().contains('mime'))) {
+        r = await subir('image/jpeg');
+      }
+      if (r.statusCode >= 300 && r.statusCode != 409) {
+        lastError = 'subirDocCifrado ${r.statusCode}: ${r.body}';
+        return null;
+      }
+      return '$bucket/$name';
+    } catch (e) {
+      lastError = 'subirDocCifrado: $e';
+      return null;
+    }
+  }
+
   /// Sube varias fotos (hasta [max]) y devuelve la lista de URLs subidas.
   static Future<List<String>> subirFotos(List<String> paths, {int max = 6}) async {
     final urls = <String>[];
@@ -870,4 +972,9 @@ class Cloud {
           .timeout(const Duration(seconds: 25));
     } catch (_) {}
   }
+}
+
+/// La fila espera la llave pública de documentos (no traba la cola).
+class SinLlaveDocs implements Exception {
+  const SinLlaveDocs();
 }

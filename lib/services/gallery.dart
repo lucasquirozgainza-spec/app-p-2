@@ -35,7 +35,15 @@ class Gallery {
     return 'OSIRIS/$mes/$tipo $mes';
   }
 
+  /// Álbumes de documentos de identidad: NUNCA van a la galería (la galería
+  /// se respalda en Google Fotos y la ve cualquiera con el celular).
+  static const _privados = {'carnet', 'documentos'};
+
+  static bool esPrivado(String? album) =>
+      _privados.contains((album ?? '').toLowerCase().replaceAll('osiris', '').trim());
+
   static Future<void> guardar(String path, {String? album}) async {
+    if (esPrivado(album)) return;
     try {
       await Gal.putImage(path, album: carpeta(album));
     } catch (_) {
