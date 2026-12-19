@@ -21,7 +21,7 @@ class DB {
     final path = p.join(dir.path, 'condocontrol.db');
     return openDatabase(
       path,
-      version: 17,
+      version: 18,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -29,6 +29,7 @@ class DB {
         await _createSchema(db);
         await _crearCola(db);
         await _v17(db);
+        await _v18(db);
         await _crearIndices(db);
         await _seed(db);
       },
@@ -126,6 +127,7 @@ class DB {
         }
         if (oldV < 16) await _crearCola(db);
         if (oldV < 17) await _v17(db);
+        if (oldV < 18) await _v18(db);
       },
     );
   }
@@ -147,6 +149,19 @@ class DB {
   /// - ingreso/salida/advertencias guardan ese id: las horas se calculan
   ///   SOLO con los registros de cada guardia.
   /// - cola_nube.tabla: la cola también sirve para las advertencias.
+  /// v18: encomienda INVERSA (un residente deja algo en recepción y lo
+  /// retira un delivery): sentido 'salida', quién la deja y quién la retira.
+  Future<void> _v18(Database db) async {
+    for (final col in [
+      "sentido TEXT DEFAULT 'entrada'", 'deja_nombre TEXT', 'retira_nombre TEXT',
+      'retira_ci TEXT', 'foto_ci TEXT', 'foto_ci2 TEXT', 'observaciones TEXT',
+    ]) {
+      try {
+        await db.execute('ALTER TABLE encomiendas ADD COLUMN $col');
+      } catch (_) {}
+    }
+  }
+
   Future<void> _v17(Database db) async {
     const cols = {
       'usuarios': ['guard_uuid TEXT', 'unit_id TEXT', 'turno TEXT', 'documento TEXT', 'telefono TEXT',
