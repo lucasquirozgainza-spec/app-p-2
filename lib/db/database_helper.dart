@@ -21,7 +21,7 @@ class DB {
     final path = p.join(dir.path, 'condocontrol.db');
     return openDatabase(
       path,
-      version: 18,
+      version: 19,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -30,6 +30,7 @@ class DB {
         await _crearCola(db);
         await _v17(db);
         await _v18(db);
+        await _v19(db);
         await _crearIndices(db);
         await _seed(db);
       },
@@ -128,6 +129,7 @@ class DB {
         if (oldV < 16) await _crearCola(db);
         if (oldV < 17) await _v17(db);
         if (oldV < 18) await _v18(db);
+        if (oldV < 19) await _v19(db);
       },
     );
   }
@@ -151,6 +153,13 @@ class DB {
   /// - cola_nube.tabla: la cola también sirve para las advertencias.
   /// v18: encomienda INVERSA (un residente deja algo en recepción y lo
   /// retira un delivery): sentido 'salida', quién la deja y quién la retira.
+  /// v19: respaldo en la nube de la foto de cada vehículo.
+  Future<void> _v19(Database db) async {
+    try {
+      await db.execute('ALTER TABLE vehiculos ADD COLUMN foto_url TEXT');
+    } catch (_) {}
+  }
+
   Future<void> _v18(Database db) async {
     for (final col in [
       "sentido TEXT DEFAULT 'entrada'", 'deja_nombre TEXT', 'retira_nombre TEXT',
