@@ -6,6 +6,7 @@ import 'db/database_helper.dart';
 import 'services/sync_remoto.dart';
 import 'services/app_state.dart';
 import 'services/retention.dart';
+import 'services/fotos_fijas.dart';
 import 'services/limpieza.dart';
 import 'services/notifications_service.dart';
 import 'services/camara.dart';
@@ -88,6 +89,11 @@ class _BootState extends State<_Boot> {
     } catch (_) {}
     // La purga (local + nube) corre DESPUÉS de iniciar la nube, así el borrado
     // de fotos viejas en Supabase Storage se ejecuta cada vez que se abre la app.
+    // Fotos de vehículos/residentes a su carpeta protegida ANTES de la
+    // limpieza por meses (antes se borraban con las de los registros).
+    try {
+      await FotosFijas.asegurar();
+    } catch (_) {}
     try {
       await Retention.purgar();
     } catch (_) {}
