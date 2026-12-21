@@ -9,6 +9,7 @@ import '../db/database_helper.dart';
 import 'app_state.dart';
 import 'cloud.dart';
 import 'device_context.dart';
+import 'fotos_fijas.dart';
 import 'notifications_service.dart';
 
 /// Configuración y datos del edificio manejados desde el MONITOR WEB.
@@ -17,7 +18,7 @@ import 'notifications_service.dart';
 /// - "Datos": listas completas del edificio (propietarios, vehículos...). La
 ///   última publicada manda; un cambio hecho en el celular se publica entero.
 class SyncRemoto {
-  static const version = '12.10';
+  static const version = '12.30';
   static const clases = ['propietarios', 'residentes', 'vehiculos', 'contactos', 'normativas', 'puntos_control', 'recurrentes'];
 
   /// Columnas que viajan por la nube (las fotos locales no viajan).
@@ -26,7 +27,7 @@ class SyncRemoto {
       'nombre_mascota', 'nro_parqueo', 'vehiculo', 'placa', 'observaciones'],
     'residentes': ['depto', 'nombre', 'parentesco', 'celular', 'observaciones'],
     'vehiculos': ['depto', 'placa', 'vehiculo', 'marca', 'modelo', 'color', 'propietario', 'nro_parqueo', 'telefono',
-      'observaciones'],
+      'observaciones', 'foto_url'],
     'contactos': ['nombre', 'telefono'],
     'normativas': ['nombre'],
     'puntos_control': ['nombre', 'codigo'],
@@ -255,11 +256,13 @@ class SyncRemoto {
     final prefs = await SharedPreferences.getInstance();
     // Las fotos locales (vehículos, residentes) se conservan si el registro sigue.
     final fotos = <String, Object?>{};
+    final urls = <String, Object?>{}; // respaldo en la nube de la foto (vehículos)
     // Recurrentes: se conserva si está DENTRO ahora (y su visita abierta).
     final estado = <String, Map<String, Object?>>{};
     if (clase == 'vehiculos' || clase == 'residentes' || clase == 'recurrentes') {
       for (final v in await db.query(clase, where: 'edificio=?', whereArgs: [ed])) {
         if (v['foto'] != null) fotos[_k(clase, v)] = v['foto'];
+        if (clase == 'vehiculos' && v['foto_url'] != null) urls[_k(clase, v)] = v['foto_url'];
         if (clase == 'recurrentes') {
           estado[_k(clase, v)] = {'dentro': v['dentro'], 'visita_abierta': v['visita_abierta'], 'created_at': v['created_at']};
         }
@@ -301,12 +304,25 @@ class SyncRemoto {
           row['created_at'] = e?['created_at'] ?? DateTime.now().toIso8601String();
         }
         final foto = fotos[_k(clase, row)];
-        if (foto != null) row['foto'] = foto;
+        if (clase == 'vehiculos') {
+          // La lista de la web puede no traer foto_url: se conserva la propia.
+          final local = urls[_k(clase, row)];
+          final nube = row['foto_url'];
+          if (nube == null || '$nube'.isEmpty) {
+            row['foto_url'] = local;
+            if (foto != null) row['foto'] = foto;
+          } else if (nube == local && foto != null) {
+            row['foto'] = foto; // misma foto: la local sirve
+          } // foto cambiada en otro celular: se baja la nueva
+        } else if (foto != null) {
+          row['foto'] = foto;
+        }
         b.insert(clase, row, conflictAlgorithm: ConflictAlgorithm.replace);
         i++;
       }
       await b.commit(noResult: true);
     });
+    if (FotosFijas.tablas.contains(clase)) FotosFijas.asegurar(soloTabla: clase);
   }
 
   /// Documento de normativas guardado en la nube: se descarga una vez y queda

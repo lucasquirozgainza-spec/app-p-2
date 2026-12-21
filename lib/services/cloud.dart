@@ -821,7 +821,7 @@ class Cloud {
   }
 
   /// Sube UNA foto comprimida y devuelve su URL pública (o null si falla).
-  static Future<String?> subirFoto(String path, {String sufijo = '', String cal = 'evidencia'}) async {
+  static Future<String?> subirFoto(String path, {String sufijo = '', String cal = 'evidencia', String? carpeta}) async {
     if (AppState.instance.soloLocal) return null; // edificio sin conexión
     try {
       // Si la foto aún se está enderezando en la cola, esperar (tope corto).
@@ -837,7 +837,9 @@ class Cloud {
         final raw = await f.readAsBytes();
         small = await compute(_comprimirFotoBytes, raw) ?? raw;
       }
-      final name = '${_edSafe()}/${DateTime.now().millisecondsSinceEpoch}_$deviceId$sufijo.${webp ? 'webp' : 'jpg'}';
+      // carpeta: subcarpeta propia (ej. fijas/) que la limpieza por meses no toca.
+      final dirN = carpeta == null ? '' : '$carpeta/';
+      final name = '${_edSafe()}/$dirN${DateTime.now().millisecondsSinceEpoch}_$deviceId$sufijo.${webp ? 'webp' : 'jpg'}';
       final r = await http
           .post(Uri.parse('$_storage/object/$bucket/$name'),
               headers: {'apikey': anonKey, 'Content-Type': webp ? 'image/webp' : 'image/jpeg', 'x-upsert': 'true'},

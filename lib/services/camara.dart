@@ -8,6 +8,7 @@ import '../screens/camera_screen.dart';
 import '../theme.dart';
 import 'app_state.dart';
 import 'img_util.dart';
+import 'ocr_service.dart';
 import 'permisos.dart';
 
 /// Punto ÚNICO para tomar fotos. Según el ajuste de ESTE celular usa:
@@ -80,7 +81,8 @@ class Camara {
       // siempre la cámara rápida (una foto tras otra, sin confirmar).
       if (AppState.instance.camaraNativa && !multi) {
         return _despues(
-            await _nativa(context, multi: multi, minFotos: minFotos, frontal: frontal, album: album), documento);
+            await _nativa(context, multi: multi, minFotos: minFotos, frontal: frontal, album: album, documento: documento),
+            documento);
       }
       if (procesada && !_proFalla && Platform.isAndroid) {
         try {
@@ -99,7 +101,8 @@ class Camara {
             context,
             MaterialPageRoute(
               builder: (_) => CameraScreen(
-                  multi: multi, minFotos: minFotos, frontal: frontal, album: album, rapida: rapida),
+                  multi: multi, minFotos: minFotos, frontal: frontal, album: album, rapida: rapida,
+                  documento: documento),
             ),
           ),
           documento);
@@ -117,6 +120,7 @@ class Camara {
   static List<String>? _despues(List<String>? fotos, bool documento) {
     if (documento && fotos != null) {
       for (final f in fotos) {
+        OcrService.precargar(f); // no hace nada si ya se está leyendo
         ImgUtil.encolarDocumento(f);
       }
     }
@@ -178,6 +182,7 @@ class Camara {
     required int minFotos,
     required bool frontal,
     String? album,
+    bool documento = false,
   }) async {
     final fotos = <String>[];
     while (true) {
@@ -200,6 +205,7 @@ class Camara {
         tomadaEn[dest] = DateTime.now();
         try { alTomar?.call(dest); } catch (_) {}
         fotos.add(dest);
+        if (documento) OcrService.precargar(dest); // se lee mientras se toma el otro lado
         ImgUtil.encolar(dest, album: album); // segundo plano
       } catch (_) {}
 

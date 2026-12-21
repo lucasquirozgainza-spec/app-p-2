@@ -38,12 +38,41 @@ class OcrService {
     }
   }
 
-  static Future<String> _texto(TextRecognizer rec, String path) async {
+  static Future<String> _texto(TextRecognizer rec, String path) async =>
+      (await _reconocer(rec, path))?.text ?? '';
+
+  // ------------------------------------------------- lectura anticipada
+  // Cada foto de documento se empieza a leer APENAS se toma (mientras el
+  // guardia fotografía el otro lado). Al pedir el resultado ya está listo.
+  static TextRecognizer? _recPre;
+  static final Map<String, Future<RecognizedText?>> _pre = {};
+
+  static void precargar(String path) {
+    if (path.isEmpty || _pre.containsKey(path)) return;
+    while (_pre.length >= 8) {
+      _pre.remove(_pre.keys.first);
+    }
+    final rec = _recPre ??= TextRecognizer(script: TextRecognitionScript.latin);
+    _pre[path] = () async {
+      try {
+        return await rec.processImage(InputImage.fromFilePath(path));
+      } catch (_) {
+        return null;
+      }
+    }();
+  }
+
+  /// Resultado anticipado si lo hay; si no, se lee ahora.
+  static Future<RecognizedText?> _reconocer(TextRecognizer rec, String path) async {
+    final f = _pre.remove(path);
+    if (f != null) {
+      final r = await f;
+      if (r != null) return r;
+    }
     try {
-      final r = await rec.processImage(InputImage.fromFilePath(path));
-      return r.text;
+      return await rec.processImage(InputImage.fromFilePath(path));
     } catch (_) {
-      return '';
+      return null;
     }
   }
 
@@ -62,7 +91,10 @@ class OcrService {
         if (rutaRot == null) continue;
         final String ruta = rutaRot;
         try {
-          final r = await rec.processImage(InputImage.fromFilePath(ruta));
+          final r = grados == 0
+              ? await _reconocer(rec, ruta)
+              : await rec.processImage(InputImage.fromFilePath(ruta));
+          if (r == null) continue;
           double alto = 1;
           for (final b in r.blocks) {
             for (final l in b.lines) {
@@ -202,8 +234,12 @@ class OcrService {
   static Future<CarnetData> leerCarnetDosLados(String frontPath, String? backPath) async {
     final rec = TextRecognizer(script: TextRecognitionScript.latin);
     try {
-      final t1 = await _textoUtil(rec, frontPath);
-      final t2 = (backPath != null && backPath.isNotEmpty) ? await _textoUtil(rec, backPath) : '';
+      // Los dos lados se leen A LA VEZ (antes uno tras otro).
+      final lados = await Future.wait([
+        _textoUtil(rec, frontPath),
+        (backPath != null && backPath.isNotEmpty) ? _textoUtil(rec, backPath) : Future.value(''),
+      ]);
+      final t1 = lados[0], t2 = lados[1];
       final r = parseDosLados(t1, t2);
       if (r.ci != null) return r;
       // El N° del carnet viene impreso en ROJO: si no salió, se reintenta con
@@ -232,7 +268,7 @@ class OcrService {
     // Número: MRZ (cualquier lado) → etiqueta "N°" del frente → número suelto
     // del frente. Nunca un número suelto del reverso (fechas, series).
     final fr = _sinSerie(frente), rv = _sinSerie(reverso);
-    final ci = _ciMrz(frente) ?? _ciMrz(reverso) ?? _ciEtiqueta(fr) ?? _ciEtiqueta(rv) ?? _ciSuelto(fr);
+    final ci = _ciMrz(frente) ?? _ciMrz(reverso) ?? _ciEtiqueta(fr) ?? _ciComun(fr, rv) ?? _ciEtiqueta(rv) ?? _ciSuelto(fr);
     // Nombre: MRZ (lo más seguro) mejorada con las etiquetas (tildes, Ñ,
     // nombres completos) → "pertenecen a:" (antiguo).
     final mrz = _nombreMrz(frente) ?? _nombreMrz(reverso);
@@ -443,13 +479,35 @@ class OcrService {
     return RegExp(r'^\d{5,9}$').hasMatch(n) ? n : null;
   }
 
+  /// Números sueltos de 6 a 8 dígitos (no parte de una fecha). Se descarta
+  /// el N° de SERIE del carnet antiguo, impreso de costado con un código al
+  /// lado ("2957332 08-L3"): no es el CI.
+  static List<String> _numerosSueltos(String texto) {
+    final out = <String>[];
+    for (final m in RegExp(r'(?<![\d/\-.])(\d{6,8})(?![\d/\-.])').allMatches(texto)) {
+      final n = m.group(1)!;
+      if (n.startsWith('0')) continue; // un CI no empieza con 0
+      final hasta = m.end + 10 > texto.length ? texto.length : m.end + 10;
+      final despues = texto.substring(m.end, hasta);
+      if (RegExp(r'^\s*\d{2}\s*[-–]\s*[A-Z0-9]{1,3}').hasMatch(despues)) continue; // serie
+      out.add(n);
+    }
+    return out;
+  }
+
+  /// El carnet antiguo repite el CI en el reverso (arriba, en rojo): un número
+  /// que aparece en LOS DOS lados es casi seguro el CI.
+  static String? _ciComun(String frente, String reverso) {
+    if (reverso.trim().isEmpty) return null;
+    final b = _numerosSueltos(reverso).toSet();
+    final comunes = _numerosSueltos(frente).where(b.contains).toSet().toList();
+    if (comunes.length != 1) return null;
+    return comunes.first;
+  }
+
   /// Número suelto de 6 a 8 dígitos (no parte de una fecha).
   static String? _ciSuelto(String texto) {
-    final nums = RegExp(r'(?<![\d/\-.])(\d{6,8})(?![\d/\-.])')
-        .allMatches(texto)
-        .map((e) => e.group(1)!)
-        .where((n) => !n.startsWith('0')) // un CI no empieza con 0 (el número rojo de costado sí)
-        .toList();
+    final nums = _numerosSueltos(texto);
     if (nums.isEmpty) return null;
     nums.sort((a, b) => b.length.compareTo(a.length));
     return nums.first;
@@ -516,8 +574,10 @@ class OcrService {
   static String? _nombreAntiguo(String texto) {
     final plana = texto.toUpperCase().replaceAll(RegExp(r'\s+'), ' ');
     final fin = r'\s*,?\s*NAC[I1L|]D[OA0]';
+    // La "A" de "pertenece a:" a veces sale en otra línea (antes o después
+    // del nombre): se ignora como palabra suelta.
     final pats = [
-      RegExp(r'PERTENEC\w*\s*A\s*[:;.]?\s*(.{5,70}?)' + fin),
+      RegExp(r'PERTENEC\w*\s*(?:A\b\s*[:;.]?\s*)?(.{5,70}?)' + fin),
       RegExp(r'\bA\s*:\s*(.{5,70}?)' + fin),
     ];
     for (final re in pats) {
@@ -525,7 +585,7 @@ class OcrService {
       if (m == null) continue;
       final cand = m.group(1)!;
       if (RegExp(r'\d').allMatches(cand).length > 2) continue; // basura
-      final r = _validar(_tokens(cand));
+      final r = _validar(_tokens(cand).where((w) => w != 'A').toList());
       if (r != null) return r;
     }
     // Respaldo por líneas: la(s) línea(s) siguiente(s) a "pertenecen a:".
@@ -540,7 +600,7 @@ class OcrService {
         if (RegExp(r'NAC[I1L]D').hasMatch(lj)) break;
         toks.addAll(_tokens(lj));
       }
-      final r = _validar(toks);
+      final r = _validar(toks.where((w) => w != 'A').toList());
       if (r != null) return r;
     }
     return null;
