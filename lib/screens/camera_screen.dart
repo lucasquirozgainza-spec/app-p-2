@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart' show openAppSettings;
 import '../services/camara.dart';
 import '../services/img_util.dart';
+import '../services/ocr_service.dart';
 import '../theme.dart';
 
 /// Cámara de OSIRIS: disparo inmediato y fotos seguidas sin confirmar.
@@ -18,7 +19,11 @@ class CameraScreen extends StatefulWidget {
   final bool frontal;
   final String? album;
   final bool rapida; // (sin efecto: todas las fotos van a resolución máxima)
-  const CameraScreen({super.key, this.multi = false, this.minFotos = 0, this.frontal = false, this.album, this.rapida = false});
+  /// Carnet / tarjeta: enfoque y exposición al CENTRO (donde va el documento,
+  /// no el fondo), marco guía y lectura del texto apenas se toma la foto.
+  final bool documento;
+  const CameraScreen({super.key, this.multi = false, this.minFotos = 0, this.frontal = false, this.album,
+      this.rapida = false, this.documento = false});
 
   @override
   State<CameraScreen> createState() => _CameraScreenState();
@@ -144,6 +149,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
     } catch (_) {}
     try { await c.setFocusMode(FocusMode.auto); } catch (_) {}
     try { await c.setExposureMode(ExposureMode.auto); } catch (_) {}
+    if (widget.documento) {
+      // El enfoque automático medía TODO el cuadro y se iba a la mesa o al
+      // fondo: con el punto al centro engancha el documento al instante.
+      try { await c.setFocusPoint(const Offset(0.5, 0.5)); } catch (_) {}
+      try { await c.setExposurePoint(const Offset(0.5, 0.5)); } catch (_) {}
+    }
     if (mounted) setState(() {});
   }
 
@@ -223,7 +234,12 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
       final XFile shot = await c.takePicture();
       final dest = await Camara.moverAFotos(shot.path);
       _fotos.add(dest);
+      if (widget.documento) OcrService.precargar(dest); // se lee mientras se toma el otro lado
       ImgUtil.encolar(dest, album: widget.album);
+      if (widget.documento) {
+        // Para el siguiente lado: vuelve a enfocar al centro.
+        try { await c.setFocusPoint(const Offset(0.5, 0.5)); } catch (_) {}
+      }
       final completo = !widget.multi || (widget.minFotos > 0 && _fotos.length >= widget.minFotos);
       if (completo) {
         _capturando = false;
@@ -345,6 +361,7 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
                     onTapDown: _enfocar,
                     child: Stack(alignment: Alignment.bottomCenter, children: [
                       CameraPreview(c!, key: _previewKey),
+                      if (widget.documento) Positioned.fill(child: _marcoDocumento()),
                       if (_focusRing != null)
                         Positioned(
                           left: _focusRing!.dx - 26,
@@ -386,6 +403,36 @@ class _CameraScreenState extends State<CameraScreen> with WidgetsBindingObserver
           ]),
         ),
     ]);
+  }
+
+  /// Marco con la forma del carnet: guía para encuadrar al centro y cerca.
+  Widget _marcoDocumento() {
+    return IgnorePointer(
+      child: Center(
+        child: FractionallySizedBox(
+          widthFactor: 0.86,
+          child: AspectRatio(
+            aspectRatio: 1.586, // carnet y tarjetas (85,6 × 54 mm)
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: Colors.white.withOpacity(.85), width: 2),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              alignment: Alignment.topCenter,
+              child: Container(
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(10)),
+                child: Text(
+                  widget.multi && _fotos.length == 1 ? 'Ahora el reverso' : 'Encuadra el documento aquí',
+                  style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _zoomBar() {

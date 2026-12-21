@@ -10,6 +10,7 @@ import '../theme.dart';
 import '../widgets/photo_field.dart';
 import '../widgets/toast.dart';
 import '../services/camara.dart';
+import '../services/fotos_fijas.dart';
 
 class VehiculosScreen extends StatefulWidget {
   const VehiculosScreen({super.key});
@@ -280,6 +281,7 @@ class _VehiculoFormState extends State<VehiculoForm> {
       }
     }
     SyncRemoto.publicarDatos('vehiculos');
+    FotosFijas.asegurar(soloTabla: 'vehiculos'); // foto protegida + respaldo
     if (!mounted) return;
     Navigator.pop(context);
   }
